@@ -261,6 +261,9 @@ class TradingEngine:
                 )
             )
         ranking.sort(key=lambda item: (item.eligible, item.final), reverse=True)
+        select = getattr(self, "_rank_for_entry", None)
+        if callable(select) and ranking:
+            ranking = select(ranking, now, market_return)
         self._remember_ranking(ranking)
 
         # Hook analytique optionnel. Les versions enrichies peuvent calculer un
@@ -289,11 +292,10 @@ class TradingEngine:
             for rank, candidate in enumerate(ranking, start=1):
                 if not candidate.eligible:
                     continue
-                if candidate.final < self.settings.signal_threshold:
-                    break
                 if not self._entry_confirmed(candidate):
                     continue
                 LOGGER.info("Candidat retenu : %s (rang %d).", candidate.name, rank)
+                self._notify_level_change(candidate)
                 self._open_position(now, candidate)
                 if self.state.get("entry_taken") or self.state.get("position"):
                     break
