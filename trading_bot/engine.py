@@ -181,8 +181,10 @@ class TradingEngine:
         if benchmark_frame is None:
             LOGGER.warning("Scan annulé : données CAC 40 indisponibles.")
             return []
+        completed_only = callable(getattr(self, "_rank_for_entry", None))
         benchmark_snapshot = build_snapshot(
-            benchmark_frame, now, self.settings.timezone
+            benchmark_frame, now, self.settings.timezone,
+            completed_only=completed_only,
         )
         if benchmark_snapshot is None:
             LOGGER.warning("Scan annulé : séance CAC 40 absente ou incomplète.")
@@ -193,7 +195,9 @@ class TradingEngine:
             frame = frames.get(ticker)
             if frame is None:
                 continue
-            snapshot = build_snapshot(frame, now, self.settings.timezone)
+            snapshot = build_snapshot(
+                frame, now, self.settings.timezone, completed_only=completed_only
+            )
             if snapshot is not None:
                 snapshots[ticker] = snapshot
 
