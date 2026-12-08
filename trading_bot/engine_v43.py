@@ -21,7 +21,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 class TradingEngineV43(TradingEngineV42):
-    """Conserve le scoring V4.2 mais enrichit la collecte pour le futur ML."""
+    """Selection sur reprises confirmees; ancien score conserve pour analyse."""
 
     def _rank_for_entry(
         self, ranking: list[Score], now: datetime, market_return: float
@@ -76,6 +76,8 @@ class TradingEngineV43(TradingEngineV42):
         ranking.sort(
             key=lambda item: (
                 self._selection_current[item.ticker]["confirmed"],
+                item.eligible,
+                self._selection_current[item.ticker]["watch"],
                 self._selection_current[item.ticker]["quality"],
                 item.final,
             ),
@@ -392,7 +394,7 @@ class TradingEngineV43(TradingEngineV42):
         return trade
 
     def _send_daily_summary(self) -> None:
-        """Ajoute le résultat et le capital V5 shadow au bilan Telegram V4.3."""
+        """Bilan du seul portefeuille paper actif."""
 
         start = float(self.state["daily_start_capital"])
         end = float(self.state["capital"])
@@ -454,8 +456,10 @@ class TradingEngineV43(TradingEngineV42):
         self.state["summary_sent"] = True
         self.store.save(self.state)
 
-    def _notify_level_change(self, leader: Score) -> None:
-        """Journalise un signal enrichi sans modifier la logique de trading."""
+    def _notify_level_change(
+        self, leader: Score, *, entry_time: datetime | None = None
+    ) -> None:
+        """Journalise aussi le signal exact de chaque entree confirmee."""
 
         levels = {"NEUTRE": 0, "SURVEILLANCE": 1, "SIGNAL": 2, "FORT": 3}
         current = levels.get(leader.level, 0)
@@ -468,13 +472,12 @@ class TradingEngineV43(TradingEngineV42):
         # niveaux du moteur de base, sans déclencher l'écriture Sheets de V4.2.
         TradingEngine._notify_level_change(self, leader)
 
-        if not will_notify:
+        if not will_notify and entry_time is None:
             return
 
-        alert_time = datetime.now(self.timezone)
-        signal_id = (
-            f"{alert_time:%Y%m%d-%H%M%S}-{leader.ticker}-{leader.level}"
-        )
+        alert_time = entry_time or datetime.now(self.timezone)
+        suffix = "ENTRY" if entry_time is not None else leader.level
+        signal_id = f"{alert_time:%Y%m%d-%H%M%S}-{leader.ticker}-{suffix}"
         snapshot = leader.snapshot
 
         # Le benchmark est relu uniquement lors d'un changement de niveau,
@@ -817,6 +820,7 @@ class TradingEngineV43(TradingEngineV42):
         snapshot_price = score.snapshot["price"]
         score.snapshot["price"] = entry
         try:
+            self._notify_level_change(score, entry_time=decision_time)
             super()._open_position(decision_time, score)
         finally:
             score.snapshot["price"] = snapshot_price
