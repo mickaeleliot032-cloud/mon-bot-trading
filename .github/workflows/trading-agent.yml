@@ -13,8 +13,8 @@ on:
   schedule:
     # GitHub Actions interprète le cron en UTC. Cette plage couvre les heures
     # de marché à Paris en été comme en hiver ; le bot ignore les passages hors marché.
-    # Déclenchement toutes les 10 minutes, décalé de 3 minutes pour éviter les pics de charge.
-    - cron: "3,13,23,33,43,53 7-16 * * 1-5"
+    # Déclenchement demandé toutes les 5 minutes, décalé de 3 minutes.
+    - cron: "3,8,13,18,23,28,33,38,43,48,53,58 7-16 * * 1-5"
 
 permissions:
   contents: read
@@ -127,6 +127,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GOOGLE_SHEETS_URL: ${{ secrets.GOOGLE_SHEETS_URL }}
           GOOGLE_SHEETS_TOKEN: ${{ secrets.GOOGLE_SHEETS_TOKEN }}
+          SCAN_INTERVAL_MINUTES: "5"
           TRIGGER_SOURCE: ${{ inputs.source || github.event.action || github.event_name }}
         run: |
           mkdir -p data
@@ -142,6 +143,7 @@ jobs:
           path: |
             data/*.csv
             data/*.json
+            data/*.jsonl
             data/execution.log
           if-no-files-found: warn
           retention-days: 30
