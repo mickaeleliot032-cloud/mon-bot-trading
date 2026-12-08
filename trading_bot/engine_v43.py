@@ -14,7 +14,7 @@ from trading_bot.engine_v42 import TradingEngineV42
 from trading_bot.indicators import build_snapshot
 from trading_bot.ml_shadow import MLShadowScorer
 from trading_bot.scoring import Score
-from trading_bot.selection import completed_minutes, evaluate_setup
+from trading_bot.selection import completed_minutes, evaluate_setup, label_trade
 from trading_bot.universe import CAC40
 
 LOGGER = logging.getLogger(__name__)
@@ -89,10 +89,12 @@ class TradingEngineV43(TradingEngineV42):
         try:
             path = self.settings.state_path.parent / "selection_v43.jsonl"
             path.parent.mkdir(parents=True, exist_ok=True)
+            observed_at = datetime.now(self.timezone).isoformat()
             with path.open("a", encoding="utf-8") as handle:
                 for rank, item in enumerate(ranking, start=1):
                     row = {
                         "scan": now.isoformat(), "ticker": item.ticker,
+                        "observed_at": observed_at,
                         "rank": rank, "legacy_score": item.final,
                         "market_return": market_return,
                         "context": item.snapshot,
@@ -397,6 +399,64 @@ class TradingEngineV43(TradingEngineV42):
         self.store.save(self.state)
         self.google_sheets.send("alert", **event)
 
+    def _finalize_selection_labels(self, now: datetime) -> None:
+        """Etiquettes hors decision, pour apprendre sur les candidats non trades."""
+        folder = self.settings.state_path.parent
+        source = folder / "selection_v43.jsonl"
+        target = folder / f"selection_labels_{now:%Y%m%d}.jsonl"
+        if target.exists() or not source.exists():
+            return
+        try:
+            rows = []
+            with source.open(encoding="utf-8") as handle:
+                for line in handle:
+                    row = json.loads(line)
+                    if row["scan"].startswith(now.date().isoformat()):
+                        rows.append(row)
+            if not rows:
+                return
+            frames = self.market_data.download_universe(
+                sorted({row["ticker"] for row in rows}),
+                period="1d", interval="1m",
+            )
+            if not frames:
+                return
+            bars = {
+                ticker: completed_minutes(frame, now)
+                for ticker, frame in frames.items()
+            }
+            deadline = datetime.combine(
+                now.date(), self.settings.forced_exit_time, self.timezone
+            )
+            temp = target.with_suffix(".tmp")
+            count = 0
+            with temp.open("w", encoding="utf-8") as handle:
+                for row in rows:
+                    observed = datetime.fromisoformat(row["observed_at"])
+                    atr = float(row["context"]["atr_pct"])
+                    sl = min(
+                        self.settings.max_sl_pct,
+                        max(self.settings.min_sl_pct,
+                            atr * self.settings.atr_sl_multiplier),
+                    )
+                    label = label_trade(
+                        bars.get(row["ticker"], pd.DataFrame()),
+                        observed, deadline, self.settings.base_tp_pct, sl,
+                    )
+                    if label["outcome"] != "NO_DATA":
+                        count += 1
+                    handle.write(json.dumps({
+                        **row, "label": label, "label_sl_pct": sl,
+                        "label_tp_pct": self.settings.base_tp_pct,
+                    }, ensure_ascii=False) + "\n")
+            if count:
+                temp.replace(target)
+                LOGGER.info("Etiquettes trois barrieres: %d/%d", count, len(rows))
+            else:
+                temp.unlink(missing_ok=True)
+        except Exception:
+            LOGGER.exception("Etiquettes ML non disponibles pour la seance.")
+
     def _finalize_signal_tracking(self, now: datetime) -> None:
         """Ajoute au suivi le rang CAC40 et les variables de timing intraday.
 
@@ -405,6 +465,7 @@ class TradingEngineV43(TradingEngineV42):
         Elles n'interviennent jamais dans le scoring ni dans la décision de trade.
         """
 
+        self._finalize_selection_labels(now)
         self._daily_ml_ranking_cache = self._build_daily_ml_ranking(now)
         try:
             super()._finalize_signal_tracking(now)
