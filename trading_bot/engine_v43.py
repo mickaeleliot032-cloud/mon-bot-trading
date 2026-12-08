@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime
 from typing import Any
@@ -13,6 +14,7 @@ from trading_bot.engine_v42 import TradingEngineV42
 from trading_bot.indicators import build_snapshot
 from trading_bot.ml_shadow import MLShadowScorer
 from trading_bot.scoring import Score
+from trading_bot.selection import completed_minutes, evaluate_setup
 from trading_bot.universe import CAC40
 
 LOGGER = logging.getLogger(__name__)
@@ -20,6 +22,91 @@ LOGGER = logging.getLogger(__name__)
 
 class TradingEngineV43(TradingEngineV42):
     """Conserve le scoring V4.2 mais enrichit la collecte pour le futur ML."""
+
+    def _rank_for_entry(
+        self, ranking: list[Score], now: datetime, market_return: float
+    ) -> list[Score]:
+        """Une seule decision paper, fondee sur une reprise et sa confirmation."""
+        previous = self.state.get("selection_watch", {})
+        current: dict[str, Any] = {}
+        self._selection_current = {}
+        try:
+            frames = self.market_data.download_universe(
+                [self.settings.benchmark, *(item.ticker for item in ranking)],
+                period="1d",
+                interval="1m",
+            )
+        except Exception:
+            LOGGER.exception("Collecte minute indisponible : aucune entree.")
+            frames = {}
+        self._selection_frames = frames
+        benchmark = frames.get(self.settings.benchmark)
+        for item in ranking:
+            try:
+                result = evaluate_setup(
+                    frames.get(item.ticker), benchmark, item.snapshot, now
+                )
+            except Exception:
+                LOGGER.exception("Configuration invalide : %s", item.ticker)
+                result = {"setup": "NONE", "watch": False, "quality": 0.0,
+                          "reason": "ERREUR_DONNEES"}
+            prior = previous.get(item.ticker, {})
+            confirmed = False
+            if result.get("watch") and item.eligible:
+                stamp = result.get("timestamp")
+                if stamp and prior.get("timestamp") and prior.get("scan"):
+                    try:
+                        elapsed = (
+                            now - datetime.fromisoformat(prior["scan"])
+                        ).total_seconds()
+                        confirmed = (
+                            0 < elapsed <= 900
+                            and stamp > prior["timestamp"]
+                            and result["setup"] != "NONE"
+                        )
+                    except (TypeError, ValueError):
+                        pass
+                current[item.ticker] = {"timestamp": stamp, "scan": now.isoformat()}
+            result["confirmed"] = confirmed
+            result["eligible"] = bool(item.eligible)
+            if result["setup"] != "NONE" and not confirmed:
+                result["reason"] = "ATTENTE_CONFIRMATION"
+            self._selection_current[item.ticker] = result
+        self.state["selection_watch"] = current
+        ranking.sort(
+            key=lambda item: (
+                self._selection_current[item.ticker]["confirmed"],
+                self._selection_current[item.ticker]["quality"],
+                item.final,
+            ),
+            reverse=True,
+        )
+        # Conservation de toutes les observations, y compris les rejets.
+        try:
+            path = self.settings.state_path.parent / "selection_v43.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                for rank, item in enumerate(ranking, start=1):
+                    row = {
+                        "scan": now.isoformat(), "ticker": item.ticker,
+                        "rank": rank, "legacy_score": item.final,
+                        "market_return": market_return,
+                        **self._selection_current[item.ticker],
+                    }
+                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            LOGGER.exception("Journal de selection indisponible.")
+        LOGGER.info(
+            "Selection V4.3 : %d configurations confirmees sur %d actions",
+            sum(r["confirmed"] for r in self._selection_current.values()),
+            len(ranking),
+        )
+        return ranking
+
+    def _entry_confirmed(self, leader: Score) -> bool:
+        """Aucun passage automatique pour un score FORT."""
+        result = getattr(self, "_selection_current", {}).get(leader.ticker, {})
+        return bool(leader.eligible and result.get("confirmed"))
 
     def _prepare_shadow_ml(
         self, ranking: list[Score], now: datetime, market_return: float
@@ -37,13 +124,7 @@ class TradingEngineV43(TradingEngineV42):
 
         # Une seule requête 1 minute pour tous les candidats afin de reconstruire
         # les quatre variables de timing disponibles au moment du signal.
-        minute_frames: dict[str, pd.DataFrame] = {}
-        try:
-            minute_frames = self.market_data.download_universe(
-                [item.ticker for item in ranking], period="1d", interval="1m"
-            )
-        except Exception as exc:
-            LOGGER.warning("Données 1 min ML shadow indisponibles : %s", exc)
+        minute_frames = getattr(self, "_selection_frames", {})
 
         rows: list[tuple[Score, dict[str, float | str]]] = []
         signal_minute = now.replace(second=0, microsecond=0)
@@ -112,12 +193,10 @@ class TradingEngineV43(TradingEngineV42):
             prediction = scorer.predict(features)
             rows.append((item, prediction))
 
-        top3_tickers = {item.ticker for item in ranking[:3]}
         valid = [
             (item, pred)
             for item, pred in rows
-            if item.ticker in top3_tickers
-            and pred.get("score_ml_combine", "") != ""
+            if item.eligible and pred.get("score_ml_combine", "") != ""
         ]
         valid.sort(
             key=lambda pair: float(pair[1]["score_ml_combine"]), reverse=True
@@ -143,7 +222,6 @@ class TradingEngineV43(TradingEngineV42):
             }
 
         if ml_choice is not None:
-            self._remember_v5_shadow_choice(ml_choice, now)
             LOGGER.info(
                 "ML shadow : choix=%s, score=%.2f, choix agent=%s "
                 "(aucun impact sur le trade).",
@@ -316,7 +394,6 @@ class TradingEngineV43(TradingEngineV42):
     def _send_daily_summary(self) -> None:
         """Ajoute le résultat et le capital V5 shadow au bilan Telegram V4.3."""
 
-        v5 = self._finalize_v5_shadow()
         start = float(self.state["daily_start_capital"])
         end = float(self.state["capital"])
         trade = self.state.get("last_trade")
@@ -334,7 +411,7 @@ class TradingEngineV43(TradingEngineV42):
         scan_errors = sum(1 for scan in scans if scan.get("status") == "error")
         strong_alerts = sum(1 for alert in alerts if alert.get("level") == "FORT")
 
-        lines = ["📊 BILAN DU JOUR V4.3 + V5 SHADOW"]
+        lines = ["📊 BILAN DU JOUR V4.3 — NOUVELLE SELECTION"]
         if trade:
             lines.extend(
                 [
@@ -348,23 +425,6 @@ class TradingEngineV43(TradingEngineV42):
             )
         else:
             lines.extend(["", "V4.3 — trade réel paper", "Trade simulé : non"])
-
-        lines.extend(["", "V5 — Shadow ML"])
-        if v5 and v5.get("result"):
-            lines.extend(
-                [
-                    f"Action : {v5['name']}",
-                    f"Score ML : {float(v5['score_ml']):.3f}" if v5.get("score_ml") != "" else "Score ML : n/d",
-                    f"Motif : {v5['reason']}",
-                    f"Performance brute : {v5['gross_return_pct']:+.2f}%",
-                    f"Résultat net : {v5['net_pnl_eur']:+.2f} €",
-                    f"Capital V5 : {v5['capital_after_eur']:.2f} €",
-                ]
-            )
-        elif v5:
-            lines.append(f"Action : {v5['name']} — résultat indisponible")
-        else:
-            lines.append("Aucun trade V5 éligible aujourd'hui")
 
         lines.extend(
             [
@@ -385,8 +445,6 @@ class TradingEngineV43(TradingEngineV42):
             "net_pnl_eur": end - start,
             "trade_taken": bool(trade),
             "trade": trade,
-            "v5_shadow": v5,
-            "v5_shadow_capital_eur": self.state.get("v5_shadow_capital"),
             "leader": leader,
             "successful_scans": successful_scans,
             "scan_errors": scan_errors,
@@ -730,42 +788,35 @@ class TradingEngineV43(TradingEngineV42):
             return False
 
     def _open_position(self, now: datetime, score: Score) -> None:
-        """Ouvre le paper trade avec le dernier cours 1 minute disponible.
-
-        Les indicateurs, le classement et la décision d'entrée restent calculés
-        à partir du snapshot 5 minutes. Seul le prix utilisé pour l'entrée, puis
-        pour les TP/SL et le suivi du trade, est rafraîchi au dernier moment.
-        En cas d'indisponibilité du flux 1 minute, le moteur retombe sur le prix
-        5 minutes existant afin de ne pas bloquer l'agent.
-        """
-
-        # Le filtre expérimental 70 % ne bloque plus les entrées.
-        # Les contrôles de risque et de confirmation du moteur parent restent actifs.
-
-        snapshot_price = float(score.snapshot["price"])
-        latest_entry = self.market_data.latest_price(score.ticker)
-
-        if latest_entry is None or latest_entry <= 0:
-            LOGGER.warning(
-                "Prix 1 min indisponible pour %s : repli sur le snapshot 5 min %.2f.",
-                score.ticker,
-                snapshot_price,
-            )
-            super()._open_position(now, score)
+        """Revalide le prix minute; aucun repli sur une cotation obsolete."""
+        result = getattr(self, "_selection_current", {}).get(score.ticker, {})
+        if not result.get("confirmed"):
             return
-
-        latest_entry = float(latest_entry)
-        LOGGER.info(
-            "Prix d'entrée rafraîchi pour %s : snapshot 5 min %.2f -> 1 min %.2f.",
-            score.ticker,
-            snapshot_price,
-            latest_entry,
-        )
-
-        # Le moteur V4.2 et son écriture Google Sheets doivent voir le même prix
-        # d'entrée. La mutation reste strictement locale à l'ouverture du trade.
-        score.snapshot["price"] = latest_entry
         try:
-            super()._open_position(now, score)
+            frame = self.market_data.download_universe(
+                [score.ticker], period="1d", interval="1m"
+            ).get(score.ticker)
+            decision_time = datetime.now(self.timezone)
+            bars = completed_minutes(frame, decision_time)
+            if bars.empty:
+                return
+            age = (
+                decision_time - bars.index[-1] - pd.Timedelta(minutes=1)
+            ).total_seconds()
+            entry = float(bars["Close"].iloc[-1])
+            drift = abs(entry / float(result["price"]) - 1) * 100
+            if age > 180 or entry <= 0 or drift > 0.15:
+                LOGGER.info(
+                    "Entree refusee %s : age %.0fs, ecart %.3f%%.",
+                    score.ticker, age, drift,
+                )
+                return
+        except Exception:
+            LOGGER.exception("Prix d'entree non verifiable pour %s", score.ticker)
+            return
+        snapshot_price = score.snapshot["price"]
+        score.snapshot["price"] = entry
+        try:
+            super()._open_position(decision_time, score)
         finally:
             score.snapshot["price"] = snapshot_price
