@@ -36,7 +36,9 @@ class Settings:
     forced_exit_time: time = time(17, 20)
     daily_summary_time: time = time(17, 30)
     extended_tp_cutoff: time = time(10, 0)
-    scan_interval_minutes: int = 15
+    scan_interval_minutes: int = field(
+        default_factory=lambda: _env_int("SCAN_INTERVAL_MINUTES", 15)
+    )
     loop_sleep_seconds: int = 30
     position_poll_seconds: int = 60
     scheduled_monitor_window_seconds: int = field(
@@ -98,6 +100,8 @@ class Settings:
             raise ValueError("PAPER_CAPITAL_EUR doit être strictement positif.")
         if self.round_trip_fees_eur < 0:
             raise ValueError("ROUND_TRIP_FEES_EUR ne peut pas être négatif.")
+        if self.scan_interval_minutes < 1:
+            raise ValueError("SCAN_INTERVAL_MINUTES doit être positif.")
         if self.scheduled_monitor_window_seconds < 0:
             raise ValueError(
                 "SCHEDULED_MONITOR_WINDOW_SECONDS ne peut pas être négatif."

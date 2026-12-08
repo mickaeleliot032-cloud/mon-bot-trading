@@ -67,6 +67,8 @@ def build_snapshot(
     frame: pd.DataFrame,
     now: datetime,
     timezone: str = "Europe/Paris",
+    *,
+    completed_only: bool = False,
 ) -> dict[str, Any] | None:
     """Transforme un historique 5 minutes en photographie exploitable."""
 
@@ -80,6 +82,10 @@ def build_snapshot(
     clean.index = _localize_index(pd.DatetimeIndex(clean.index), timezone)
 
     local_now = now.astimezone(ZoneInfo(timezone))
+    if completed_only:
+        clean = clean.loc[clean.index + pd.Timedelta(minutes=5) <= local_now]
+        if len(clean) < 30:
+            return None
     session_mask = clean.index.date == local_now.date()
     session = clean.loc[session_mask]
     if session.empty:

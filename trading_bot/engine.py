@@ -181,8 +181,10 @@ class TradingEngine:
         if benchmark_frame is None:
             LOGGER.warning("Scan annulé : données CAC 40 indisponibles.")
             return []
+        completed_only = callable(getattr(self, "_rank_for_entry", None))
         benchmark_snapshot = build_snapshot(
-            benchmark_frame, now, self.settings.timezone
+            benchmark_frame, now, self.settings.timezone,
+            completed_only=completed_only,
         )
         if benchmark_snapshot is None:
             LOGGER.warning("Scan annulé : séance CAC 40 absente ou incomplète.")
@@ -193,7 +195,9 @@ class TradingEngine:
             frame = frames.get(ticker)
             if frame is None:
                 continue
-            snapshot = build_snapshot(frame, now, self.settings.timezone)
+            snapshot = build_snapshot(
+                frame, now, self.settings.timezone, completed_only=completed_only
+            )
             if snapshot is not None:
                 snapshots[ticker] = snapshot
 
@@ -261,6 +265,9 @@ class TradingEngine:
                 )
             )
         ranking.sort(key=lambda item: (item.eligible, item.final), reverse=True)
+        select = getattr(self, "_rank_for_entry", None)
+        if callable(select) and ranking:
+            ranking = select(ranking, now, market_return)
         self._remember_ranking(ranking)
 
         # Hook analytique optionnel. Les versions enrichies peuvent calculer un
@@ -289,11 +296,10 @@ class TradingEngine:
             for rank, candidate in enumerate(ranking, start=1):
                 if not candidate.eligible:
                     continue
-                if candidate.final < self.settings.signal_threshold:
-                    break
                 if not self._entry_confirmed(candidate):
                     continue
                 LOGGER.info("Candidat retenu : %s (rang %d).", candidate.name, rank)
+                self._notify_level_change(candidate)
                 self._open_position(now, candidate)
                 if self.state.get("entry_taken") or self.state.get("position"):
                     break
