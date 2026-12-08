@@ -122,3 +122,58 @@ def evaluate_setup(
         "vwap_distance_pct": dist, "consolidation_pct": width,
         "volume_ratio_1m": vol, "pullback_pct": pullback,
     }
+
+
+def label_trade(
+    bars: pd.DataFrame,
+    observed: datetime,
+    deadline: datetime,
+    tp_pct: float,
+    sl_pct: float,
+) -> dict[str, Any]:
+    """Label causal a trois barrieres fixes, pas le P&L reel du moteur."""
+    start = pd.Timestamp(observed).ceil("min")
+    cutoff = pd.Timestamp(deadline)
+    if bars.empty or start >= cutoff:
+        return {"outcome": "NO_DATA"}
+    path = bars.loc[(bars.index >= start) & (bars.index < cutoff)]
+    if path.empty or path.index[0] != start:
+        return {"outcome": "NO_DATA"}
+    entry = float(path["Open"].iloc[0])
+    if not isfinite(entry) or entry <= 0 or min(tp_pct, sl_pct) <= 0:
+        return {"outcome": "NO_DATA"}
+    tp = entry * (1 + tp_pct / 100)
+    sl = entry * (1 - sl_pct / 100)
+    expected = start
+    for stamp, bar in path.iterrows():
+        if stamp != expected:
+            return {"outcome": "NO_DATA"}
+        opening, high, low = (float(bar[k]) for k in ("Open", "High", "Low"))
+        # En cas de saut de prix, ne suppose pas une execution au stop.
+        if opening <= sl:
+            outcome, exit_price = "SL_FIRST", opening
+        elif opening >= tp:
+            outcome, exit_price = "TP_FIRST", tp
+        elif low <= sl:
+            # Convention prudente lorsque TP et SL sont touches ensemble.
+            outcome, exit_price = "SL_FIRST", sl
+        elif high >= tp:
+            outcome, exit_price = "TP_FIRST", tp
+        else:
+            expected += pd.Timedelta(minutes=1)
+            continue
+        return {
+            "outcome": outcome, "entry_price": entry,
+            "exit_price": exit_price, "entry_time": start.isoformat(),
+            "exit_bar": stamp.isoformat(),
+            "gross_return_pct": (exit_price / entry - 1) * 100,
+        }
+    if expected != cutoff:
+        return {"outcome": "NO_DATA"}
+    exit_price = float(path["Close"].iloc[-1])
+    return {
+        "outcome": "TIME_EXIT", "entry_price": entry,
+        "exit_price": exit_price, "entry_time": start.isoformat(),
+        "exit_bar": path.index[-1].isoformat(),
+        "gross_return_pct": (exit_price / entry - 1) * 100,
+    }
