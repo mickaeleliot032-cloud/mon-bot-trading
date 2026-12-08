@@ -1,4 +1,5 @@
 """Selection experimentale V4.3: configurations causales sur barres cloturees."""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -47,11 +48,13 @@ def evaluate_setup(
         return result
     stamp = bars.index[-1]
     age = (now - stamp - pd.Timedelta(minutes=1)).total_seconds()
-    if age > 180 or stamp not in market.index:
+    context_age = (now - pd.Timestamp(snapshot["timestamp"])).total_seconds()
+    if age > 180 or not 300 <= context_age <= 720 or stamp not in market.index:
         return {**result, "reason": "DONNEES_RETARDEES"}
     recent = bars.tail(16)
-    if not (recent.index.to_series().diff().iloc[1:] ==
-            pd.Timedelta(minutes=1)).all():
+    if not (
+        recent.index.to_series().diff().iloc[1:] == pd.Timedelta(minutes=1)
+    ).all():
         return {**result, "reason": "BOUGIES_MANQUANTES"}
     reference = stamp - pd.Timedelta(minutes=5)
     if reference not in market.index:
@@ -73,10 +76,13 @@ def evaluate_setup(
     mom1 = (price / float(close.iloc[-2]) - 1) * 100
     mom5 = (price / float(close.iloc[-6]) - 1) * 100
     prev5 = (float(close.iloc[-6]) / float(close.iloc[-11]) - 1) * 100
-    relative5 = mom5 - (
-        float(market.loc[stamp, "Close"]) /
-        float(market.loc[reference, "Close"]) - 1
-    ) * 100
+    market_now = float(market.loc[stamp, "Close"])
+    market_before = float(market.loc[reference, "Close"])
+    if not (isfinite(market_now) and isfinite(market_before)):
+        return result
+    if market_now <= 0 or market_before <= 0:
+        return result
+    relative5 = mom5 - (market_now / market_before - 1) * 100
     base = bars.iloc[-11:-1]
     resistance = float(base["High"].max())
     support = float(base["Low"].min())
