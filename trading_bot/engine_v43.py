@@ -29,7 +29,7 @@ class TradingEngineV43(TradingEngineV42):
         """Une seule decision paper, fondee sur une reprise et sa confirmation."""
         previous = self.state.get("selection_watch", {})
         current: dict[str, Any] = {}
-        self._selection_current = {}
+        self._selection_current: dict[str, dict[str, Any]] = {}
         try:
             frames = self.market_data.download_universe(
                 [self.settings.benchmark, *(item.ticker for item in ranking)],
@@ -69,7 +69,9 @@ class TradingEngineV43(TradingEngineV42):
                 current[item.ticker] = {"timestamp": stamp, "scan": now.isoformat()}
             result["confirmed"] = confirmed
             result["eligible"] = bool(item.eligible)
-            if result["setup"] != "NONE" and not confirmed:
+            if not item.eligible:
+                result["reason"] = "GAP_NON_ELIGIBLE"
+            elif result["setup"] != "NONE" and not confirmed:
                 result["reason"] = "ATTENTE_CONFIRMATION"
             self._selection_current[item.ticker] = result
         self.state["selection_watch"] = current
@@ -93,6 +95,8 @@ class TradingEngineV43(TradingEngineV42):
                         "scan": now.isoformat(), "ticker": item.ticker,
                         "rank": rank, "legacy_score": item.final,
                         "market_return": market_return,
+                        "context": item.snapshot,
+                        "sector": item.sector,
                         **self._selection_current[item.ticker],
                     }
                     handle.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -235,163 +239,6 @@ class TradingEngineV43(TradingEngineV42):
                 ),
                 agent_choice.name,
             )
-
-    def _remember_v5_shadow_choice(self, choice: Score, now: datetime) -> None:
-        """Ouvre le premier paper trade V5 éligible, sans influencer V4.3."""
-
-        if self.state.get("v5_shadow_trade"):
-            return
-        if now.time() < self.settings.entry_start_time:
-            return
-        if not self._entry_confirmed(choice):
-            return
-
-        entry = self.market_data.latest_price(choice.ticker)
-        if entry is None or entry <= 0:
-            entry = float(choice.snapshot["price"])
-        entry = float(entry)
-
-        atr_distance = (
-            float(choice.snapshot["atr_pct"]) * self.settings.atr_sl_multiplier
-        )
-        stop_distance = min(
-            self.settings.max_sl_pct,
-            max(self.settings.min_sl_pct, atr_distance),
-        )
-        ml = self._ml_shadow_current.get(choice.ticker, {})
-        capital = float(
-            self.state.setdefault(
-                "v5_shadow_capital",
-                self.state.get("daily_start_capital", self.state["capital"]),
-            )
-        )
-        self.state["v5_shadow_daily_start_capital"] = capital
-        self.state["v5_shadow_trade"] = {
-            "ticker": choice.ticker,
-            "name": choice.name,
-            "entry_time": now.isoformat(),
-            "entry_price": entry,
-            "shares": capital / entry,
-            "capital_before": capital,
-            "score_ml": ml.get("score_ml_combine", ""),
-            "proba_top3_ml": ml.get("proba_top3_ml", ""),
-            "proba_potentiel_1pct_ml": ml.get("proba_potentiel_1pct_ml", ""),
-            "stop_price": entry * (1 - stop_distance / 100),
-            "base_target_price": entry * (1 + self.settings.base_tp_pct / 100),
-            "extended_target_price": entry * (1 + self.settings.extended_tp_pct / 100),
-            "extended_mode": False,
-            "peak_price": entry,
-        }
-        self.store.save(self.state)
-
-    def _finalize_v5_shadow(self) -> dict[str, Any] | None:
-        """Rejoue la logique de sortie V4.3 sur le choix V5 avec les cours 1 min."""
-
-        trade = self.state.get("v5_shadow_trade")
-        if not trade:
-            return None
-        if trade.get("result"):
-            return trade
-
-        try:
-            frame = self.market_data.download_universe(
-                [trade["ticker"]], period="1d", interval="1m"
-            ).get(trade["ticker"])
-            if frame is None or frame.empty:
-                return trade
-            frame = self._localize_market_frame(frame)
-            entry_time = datetime.fromisoformat(trade["entry_time"]).astimezone(
-                self.timezone
-            )
-            after = frame.loc[frame.index >= entry_time]
-            if after.empty:
-                return trade
-
-            entry = float(trade["entry_price"])
-            stop_price = float(trade["stop_price"])
-            base_target = float(trade["base_target_price"])
-            extended_target = float(trade["extended_target_price"])
-            extended_mode = False
-            peak_price = entry
-            reason = "SORTIE_HORAIRE"
-            exit_price = float(pd.to_numeric(after["Close"], errors="coerce").dropna().iloc[-1])
-            exit_time = after.index[-1]
-
-            for stamp, row in after.iterrows():
-                high = float(row["High"])
-                low = float(row["Low"])
-                peak_price = max(peak_price, high)
-
-                # Convention prudente pour une bougie 1 min ambiguë.
-                if low <= stop_price:
-                    reason = (
-                        "TRAILING_STOP"
-                        if extended_mode
-                        else ("BREAKEVEN" if stop_price >= entry else "STOP_LOSS")
-                    )
-                    exit_price, exit_time = stop_price, stamp
-                    break
-
-                gain_high_pct = (high / entry - 1) * 100
-                if (
-                    not extended_mode
-                    and gain_high_pct >= self.settings.breakeven_trigger_pct
-                ):
-                    stop_price = max(stop_price, entry)
-
-                if high >= base_target:
-                    if (
-                        stamp.time() < self.settings.extended_tp_cutoff
-                        and not extended_mode
-                    ):
-                        extended_mode = True
-                        stop_price = max(stop_price, entry)
-                    elif not extended_mode:
-                        reason, exit_price, exit_time = "TP_1", base_target, stamp
-                        break
-
-                if extended_mode:
-                    trailing = peak_price * (
-                        1 - self.settings.trailing_distance_pct / 100
-                    )
-                    stop_price = max(stop_price, trailing)
-                    if high >= extended_target:
-                        reason, exit_price, exit_time = "TP_2", extended_target, stamp
-                        break
-
-            gross_value = float(trade["shares"]) * exit_price
-            capital_after = gross_value - self.settings.round_trip_fees_eur
-            capital_before = float(trade["capital_before"])
-            net_pnl = capital_after - capital_before
-            gross_return = (exit_price / entry - 1) * 100
-            trade.update(
-                {
-                    "exit_time": exit_time.isoformat(),
-                    "exit_price": round(exit_price, 4),
-                    "reason": reason,
-                    "gross_return_pct": round(gross_return, 3),
-                    "net_pnl_eur": round(net_pnl, 2),
-                    "capital_after_eur": round(capital_after, 2),
-                    "result": "GAGNE" if net_pnl > 0 else "PERDU",
-                }
-            )
-            self.state["v5_shadow_capital"] = round(capital_after, 2)
-            history = self.state.setdefault("v5_shadow_history", [])
-            history.append(
-                {
-                    "date": self.state.get("date"),
-                    **{key: trade.get(key) for key in (
-                        "ticker", "name", "entry_time", "entry_price", "exit_time",
-                        "exit_price", "score_ml", "reason", "gross_return_pct",
-                        "net_pnl_eur", "capital_before", "capital_after_eur", "result"
-                    )},
-                }
-            )
-            self.state["v5_shadow_history"] = history[-250:]
-            self.store.save(self.state)
-        except Exception as exc:
-            LOGGER.warning("Résultat V5 shadow non calculable : %s", exc)
-        return trade
 
     def _send_daily_summary(self) -> None:
         """Bilan du seul portefeuille paper actif."""
@@ -744,51 +591,6 @@ class TradingEngineV43(TradingEngineV42):
             )
 
         return payload
-
-    def _timing_filter_allows_entry(self, now: datetime, score: Score) -> bool:
-        """Filtre expérimental 70 % calculé sans données futures.
-
-        Ratio = progression depuis l'ouverture / amplitude haussière déjà
-        observée avant la minute du signal. Ce ratio n'est PAS l'indicateur
-        MOUVEMENT_CONSOMME_PCT du suivi de fin de journée.
-        """
-        try:
-            frame = self.market_data.download_universe(
-                [score.ticker], period="1d", interval="1m"
-            ).get(score.ticker)
-            if frame is None or frame.empty:
-                LOGGER.warning("Filtre timing : données absentes pour %s ; entrée refusée.", score.ticker)
-                return False
-            session = self._localize_market_frame(frame)
-            session = session.loc[session.index.date == now.date()]
-            cutoff = now.replace(second=0, microsecond=0)
-            before = session.loc[session.index < cutoff]
-            if before.empty:
-                LOGGER.warning("Filtre timing : historique insuffisant pour %s ; entrée refusée.", score.ticker)
-                return False
-            opens = pd.to_numeric(before["Open"], errors="coerce").dropna()
-            highs = pd.to_numeric(before["High"], errors="coerce").dropna()
-            if opens.empty or highs.empty:
-                return False
-            opening = float(opens.iloc[0])
-            prior_high = float(highs.max())
-            current = float(score.snapshot["price"])
-            if opening <= 0 or current <= 0:
-                return False
-            amplitude = prior_high - opening
-            if amplitude <= 0:
-                LOGGER.info("Filtre timing %s : aucune hausse préalable ; entrée autorisée.", score.ticker)
-                return True
-            consumed = max(0.0, (current - opening) / amplitude * 100)
-            allowed = consumed <= 70.0
-            LOGGER.info(
-                "Filtre timing 70 %% : %s, progression %.1f %% du mouvement déjà observé ; %s.",
-                score.ticker, consumed, "entrée autorisée" if allowed else "entrée refusée",
-            )
-            return allowed
-        except Exception:
-            LOGGER.exception("Filtre timing : calcul impossible pour %s ; entrée refusée.", score.ticker)
-            return False
 
     def _open_position(self, now: datetime, score: Score) -> None:
         """Revalide le prix minute; aucun repli sur une cotation obsolete."""
