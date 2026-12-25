@@ -182,6 +182,8 @@ class TradingEngine:
             LOGGER.warning("Scan annulé : données CAC 40 indisponibles.")
             return []
         completed_only = callable(getattr(self, "_rank_for_entry", None))
+        if completed_only:
+            self._selection_context_frames = frames
         benchmark_snapshot = build_snapshot(
             benchmark_frame, now, self.settings.timezone,
             completed_only=completed_only,

@@ -87,3 +87,27 @@ pytest -q
 Les résultats restent des simulations. Yahoo Finance peut fournir des données
 retardées ou incomplètes ; la V4 ne doit pas être utilisée pour exécuter
 automatiquement des ordres réels.
+
+### Ajustement V4.3 — décembre 2026
+
+- Le contexte 5 min est utilisable jusqu'à 25 minutes après la **fin**
+  de la dernière bougie ; le contexte est réaligné si nécessaire sur la
+  dernière minute commune au titre et au CAC 40. Une minute retardée peut
+  être analysée jusqu'à 25 minutes, mais ne peut jamais déclencher de paper
+  trade si la dernière minute alignée a plus de 180 secondes de retard.
+- Deux clôtures 1 min haussières successives au-dessus de l'EMA et du VWAP
+  peuvent confirmer une consolidation ou un rebond ; la confirmation au scan
+  suivant reste possible. Le prix est recontrôlé avant toute entrée (180 s,
+  dérive maximum 0,15 %, une entrée par séance).
+- Le journal sépare les âges du contexte, du prix et du benchmark, et distingue
+  les configurations détectées des entrées autorisées. Les quatre seuils
+  alternatifs (volume 1,0 ; distance VWAP 1,2 % ; consolidation 0,85 % ;
+  extension 0,35 %) sont évalués un par un et seulement journalisés.
+- La collecte des cibles à trois barrières attend 25 minutes après la sortie
+  forcée (17 h 45 en configuration standard). Les labels incomplets sont
+  retentés toutes les 10 minutes lors des passages suivants ; les labels
+  valides sont conservés et les barres manquantes ne sont pas inventées.
+  Les historiques 1 min effectivement récupérés sont conservés en CSV.
+- Le capital, les objectifs, frais et stops sont inchangés. Aucun ordre réel.
+  L'utilisation d'un flux 1 min réellement frais reste une condition d'entrée ;
+  si le fournisseur demeure retardé, le moteur observe sans prendre position.

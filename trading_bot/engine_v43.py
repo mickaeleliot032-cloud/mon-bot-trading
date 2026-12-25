@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timedelta
+from math import isfinite
 from typing import Any
 
 import pandas as pd
@@ -14,7 +16,12 @@ from trading_bot.engine_v42 import TradingEngineV42
 from trading_bot.indicators import build_snapshot
 from trading_bot.ml_shadow import MLShadowScorer
 from trading_bot.scoring import Score
-from trading_bot.selection import completed_minutes, evaluate_setup, label_trade
+from trading_bot.selection import (
+    MAX_ENTRY_AGE_SECONDS,
+    completed_minutes,
+    evaluate_setup,
+    label_trade,
+)
 from trading_bot.universe import CAC40
 
 LOGGER = logging.getLogger(__name__)
@@ -42,10 +49,34 @@ class TradingEngineV43(TradingEngineV42):
         self._selection_frames = frames
         benchmark = frames.get(self.settings.benchmark)
         for item in ranking:
+            context = item.snapshot
             try:
+                # The 5m snapshot and the 1m feed may arrive at different
+                # times. Rebuild the trend context at the aligned minute
+                # rather than comparing prices from different market times.
+                minute = completed_minutes(frames.get(item.ticker), now)
+                market_minutes = completed_minutes(benchmark, now)
+                shared = minute.index.intersection(market_minutes.index)
+                if not shared.empty:
+                    aligned_close = shared[-1] + pd.Timedelta(minutes=1)
+                    context_close = pd.Timestamp(context["timestamp"]) + pd.Timedelta(
+                        minutes=5
+                    )
+                    if context_close > aligned_close:
+                        context_frame = getattr(
+                            self, "_selection_context_frames", {}
+                        ).get(item.ticker)
+                        if context_frame is not None:
+                            aligned = build_snapshot(
+                                context_frame, aligned_close.to_pydatetime(),
+                                self.settings.timezone, completed_only=True,
+                            )
+                            if aligned is not None:
+                                context = aligned
                 result = evaluate_setup(
-                    frames.get(item.ticker), benchmark, item.snapshot, now
+                    frames.get(item.ticker), benchmark, context, now
                 )
+                result["selection_context_timestamp"] = context["timestamp"]
             except Exception:
                 LOGGER.exception("Configuration invalide : %s", item.ticker)
                 result = {"setup": "NONE", "watch": False, "quality": 0.0,
@@ -67,10 +98,52 @@ class TradingEngineV43(TradingEngineV42):
                     except (TypeError, ValueError):
                         pass
                 current[item.ticker] = {"timestamp": stamp, "scan": now.isoformat()}
+            prior_confirmed = confirmed
+            structurally_confirmed = (
+                result.get("setup") != "NONE"
+                and (prior_confirmed or result.get("minute_confirmed", False))
+            )
+            confirmed = bool(
+                item.eligible and structurally_confirmed and result.get("entry_fresh")
+            )
+            result["structure_confirmed"] = bool(structurally_confirmed)
+            result["confirmation_mode"] = (
+                "MINUTE" if result.get("minute_confirmed") else
+                "SCAN_PRECEDENT" if prior_confirmed else "NONE"
+            )
             result["confirmed"] = confirmed
+            # Each exploratory threshold is evaluated independently, logged
+            # only, and never changes the active entry decision.
+            variants = (
+                ("volume_1_0", "volume_ratio_1m", 1.0, 1.1, True,
+                 {"min_volume_ratio": 1.0}),
+                ("vwap_1_2", "vwap_distance_pct", 1.0, 1.2, False,
+                 {"max_vwap_distance": 1.2}),
+                ("consolidation_0_85", "consolidation_pct", 0.65, 0.85, False,
+                 {"max_consolidation": 0.85}),
+                ("extension_0_35", "extension_pct", 0.25, 0.35, False,
+                 {"max_extension": 0.35}),
+            )
+            for name, feature, low, high, lower_bound, kwargs in variants:
+                variant_setup = result["setup"]
+                value = result.get(feature)
+                in_band = value is not None and (
+                    low <= value < high if lower_bound else low < value <= high
+                )
+                if variant_setup == "NONE" and in_band:
+                    try:
+                        variant_setup = evaluate_setup(
+                            frames.get(item.ticker), benchmark, context, now, **kwargs
+                        )["setup"]
+                    except Exception:
+                        LOGGER.exception("Simulation seuil %s indisponible", name)
+                result[f"test_{name}_setup"] = variant_setup
             result["eligible"] = bool(item.eligible)
             if not item.eligible:
                 result["reason"] = "GAP_NON_ELIGIBLE"
+            elif result.get("aligned_age_seconds", 0) > MAX_ENTRY_AGE_SECONDS:
+                result["structure_reason"] = result["reason"]
+                result["reason"] = "PRIX_1M_RETARDE"
             elif result["setup"] != "NONE" and not confirmed:
                 result["reason"] = "ATTENTE_CONFIRMATION"
             self._selection_current[item.ticker] = result
@@ -104,17 +177,23 @@ class TradingEngineV43(TradingEngineV42):
                     handle.write(json.dumps(row, ensure_ascii=False) + "\n")
         except OSError:
             LOGGER.exception("Journal de selection indisponible.")
+        reasons = Counter(r["reason"] for r in self._selection_current.values())
         LOGGER.info(
-            "Selection V4.3 : %d configurations confirmees sur %d actions",
+            "Selection V4.3 : %d structures, %d confirmees, %d prix frais sur %d "
+            "actions. Motifs : %s",
+            sum(r.get("setup") != "NONE" for r in self._selection_current.values()),
             sum(r["confirmed"] for r in self._selection_current.values()),
-            len(ranking),
+            sum(bool(r.get("entry_fresh")) for r in self._selection_current.values()),
+            len(ranking), dict(reasons),
         )
         return ranking
 
     def _entry_confirmed(self, leader: Score) -> bool:
         """Aucun passage automatique pour un score FORT."""
         result = getattr(self, "_selection_current", {}).get(leader.ticker, {})
-        return bool(leader.eligible and result.get("confirmed"))
+        return bool(
+            leader.eligible and result.get("confirmed") and result.get("entry_fresh")
+        )
 
     def _prepare_shadow_ml(
         self, ranking: list[Score], now: datetime, market_return: float
@@ -404,9 +483,23 @@ class TradingEngineV43(TradingEngineV42):
         folder = self.settings.state_path.parent
         source = folder / "selection_v43.jsonl"
         target = folder / f"selection_labels_{now:%Y%m%d}.jsonl"
-        if target.exists() or not source.exists():
+        # Wait until even a delayed feed should contain the forced-exit bar.
+        # Retry an incomplete label file on subsequent passes (not every scan).
+        ready_at = datetime.combine(
+            now.date(), self.settings.forced_exit_time, self.timezone
+        ) + timedelta(minutes=25)
+        if now < ready_at or not source.exists():
+            return
+        last_attempt = self.state.get("selection_labels_attempt_at")
+        if last_attempt and now - datetime.fromisoformat(last_attempt) < timedelta(
+            minutes=10
+        ):
+            return
+        if self.state.get("selection_labels_complete_date") == now.date().isoformat():
             return
         try:
+            self.state["selection_labels_attempt_at"] = now.isoformat()
+            self.store.save(self.state)
             rows = []
             with source.open(encoding="utf-8") as handle:
                 for line in handle:
@@ -425,6 +518,41 @@ class TradingEngineV43(TradingEngineV42):
                 ticker: completed_minutes(frame, now)
                 for ticker, frame in frames.items()
             }
+            # Retain actual minute history for future calibration/replay.
+            # Never fill a gap with an invented OHLC bar.
+            raw_path = folder / f"selection_bars_{now:%Y%m%d}.csv"
+            if bars and any(not frame.empty for frame in bars.values()):
+                raw = pd.concat(
+                    {
+                        ticker: frame for ticker, frame in bars.items()
+                        if not frame.empty
+                    },
+                    names=["ticker", "timestamp"],
+                )
+                raw.index = pd.MultiIndex.from_arrays(
+                    [raw.index.get_level_values(0),
+                     raw.index.get_level_values(1).map(lambda x: x.isoformat())],
+                    names=["ticker", "timestamp"],
+                )
+                # Do not replace previously received bars with a partial response.
+                if raw_path.exists():
+                    prior_raw = pd.read_csv(raw_path, index_col=[0, 1])
+                    raw = pd.concat([prior_raw, raw])
+                    raw = raw.loc[~raw.index.duplicated(keep="last")]
+                for ticker, group in raw.groupby(level=0):
+                    frame = group.droplevel(0).copy()
+                    frame.index = pd.to_datetime(frame.index, utc=True)
+                    bars[ticker] = completed_minutes(frame, now)
+                raw_temp = raw_path.with_suffix(".tmp")
+                raw.to_csv(raw_temp)
+                raw_temp.replace(raw_path)
+            previous = {}
+            if target.exists():
+                with target.open(encoding="utf-8") as handle:
+                    for line in handle:
+                        old = json.loads(line)
+                        if old["label"]["outcome"] != "NO_DATA":
+                            previous[(old["scan"], old["ticker"])] = old["label"]
             deadline = datetime.combine(
                 now.date(), self.settings.forced_exit_time, self.timezone
             )
@@ -439,21 +567,23 @@ class TradingEngineV43(TradingEngineV42):
                         max(self.settings.min_sl_pct,
                             atr * self.settings.atr_sl_multiplier),
                     )
-                    label = label_trade(
-                        bars.get(row["ticker"], pd.DataFrame()),
-                        observed, deadline, self.settings.base_tp_pct, sl,
-                    )
+                    label = previous.get((row["scan"], row["ticker"]))
+                    if label is None:
+                        label = label_trade(
+                            bars.get(row["ticker"], pd.DataFrame()),
+                            observed, deadline, self.settings.base_tp_pct, sl,
+                        )
                     if label["outcome"] != "NO_DATA":
                         count += 1
                     handle.write(json.dumps({
                         **row, "label": label, "label_sl_pct": sl,
                         "label_tp_pct": self.settings.base_tp_pct,
                     }, ensure_ascii=False) + "\n")
-            if count:
-                temp.replace(target)
-                LOGGER.info("Etiquettes trois barrieres: %d/%d", count, len(rows))
-            else:
-                temp.unlink(missing_ok=True)
+            temp.replace(target)
+            LOGGER.info("Etiquettes trois barrieres: %d/%d", count, len(rows))
+            if count == len(rows):
+                self.state["selection_labels_complete_date"] = now.date().isoformat()
+                self.store.save(self.state)
         except Exception:
             LOGGER.exception("Etiquettes ML non disponibles pour la seance.")
 
@@ -466,6 +596,11 @@ class TradingEngineV43(TradingEngineV42):
         """
 
         self._finalize_selection_labels(now)
+        if not any(
+            not item.get("sent_to_sheets")
+            for item in self.state.get("signal_tracking", [])
+        ):
+            return
         self._daily_ml_ranking_cache = self._build_daily_ml_ranking(now)
         try:
             super()._finalize_signal_tracking(now)
@@ -656,7 +791,11 @@ class TradingEngineV43(TradingEngineV42):
     def _open_position(self, now: datetime, score: Score) -> None:
         """Revalide le prix minute; aucun repli sur une cotation obsolete."""
         result = getattr(self, "_selection_current", {}).get(score.ticker, {})
-        if not result.get("confirmed"):
+        if (
+            not score.eligible or not result.get("confirmed")
+            or not result.get("entry_fresh") or self.state.get("entry_taken")
+            or self.state.get("position")
+        ):
             return
         try:
             frame = self.market_data.download_universe(
@@ -671,7 +810,13 @@ class TradingEngineV43(TradingEngineV42):
             ).total_seconds()
             entry = float(bars["Close"].iloc[-1])
             drift = abs(entry / float(result["price"]) - 1) * 100
-            if age > 180 or entry <= 0 or drift > 0.15:
+            selected_at = pd.Timestamp(result["timestamp"]) + pd.Timedelta(minutes=1)
+            selection_age = (decision_time - selected_at).total_seconds()
+            if (
+                age > MAX_ENTRY_AGE_SECONDS or not 0 <= selection_age <= 300
+                or not isfinite(entry) or entry <= 0 or not isfinite(drift)
+                or drift > 0.15 or decision_time.time() > self.settings.last_scan_time
+            ):
                 LOGGER.info(
                     "Entree refusee %s : age %.0fs, ecart %.3f%%.",
                     score.ticker, age, drift,

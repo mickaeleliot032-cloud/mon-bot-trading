@@ -52,8 +52,10 @@ def test_future_bars_cannot_change_selection():
 def test_stale_data_refused():
     now, bars, market, snapshot = _fixture()
     result = evaluate_setup(bars, market, snapshot, now + timedelta(minutes=4))
-    assert result["setup"] == "NONE"
-    assert result["reason"] == "DONNEES_RETARDEES"
+    # Delayed data may be analysed, never used to open a trade.
+    assert result["setup"] == "CONSOLIDATION"
+    assert not result["entry_fresh"]
+    assert result["aligned_age_seconds"] == 240
 
 
 def test_extension_without_new_reprise_refused():
@@ -81,3 +83,54 @@ def test_first_barrier_does_not_use_predecision_bar():
     result = label_trade(bars, start, now, 1.0, 0.6)
     assert result["outcome"] == "TP_FIRST"
     assert result["entry_time"] == start.isoformat()
+
+
+def test_context_delay_does_not_block_fresh_minute():
+    now, bars, market, snapshot = _fixture()
+    snapshot["timestamp"] = (now - timedelta(minutes=21)).isoformat()
+    result = evaluate_setup(bars, market, snapshot, now)
+    assert result["setup"] == "CONSOLIDATION"
+    assert result["entry_fresh"]
+    assert result["minute_confirmed"]
+    assert result["context_age_seconds"] == 960
+
+
+def test_context_too_old_still_refused():
+    now, bars, market, snapshot = _fixture()
+    snapshot["timestamp"] = (now - timedelta(minutes=35)).isoformat()
+    result = evaluate_setup(bars, market, snapshot, now)
+    assert result["reason"] == "CONTEXTE_RETARDE"
+    assert not result["entry_fresh"]
+
+
+def test_delayed_minutes_never_fresh():
+    now, bars, market, snapshot = _fixture()
+    now += timedelta(minutes=16)
+    result = evaluate_setup(bars, market, snapshot, now)
+    assert result["setup"] == "CONSOLIDATION"
+    assert result["price_age_seconds"] == 960
+    assert not result["entry_fresh"]
+
+
+def test_context_later_than_aligned_minute_rejected():
+    now, bars, market, snapshot = _fixture()
+    extra = bars.iloc[[0]].copy()
+    extra.index = extra.index - pd.Timedelta(minutes=1)
+    result = evaluate_setup(pd.concat([extra, bars]), market.iloc[:-1], snapshot, now)
+    assert result["reason"] == "CONTEXTE_NON_ALIGNE"
+    assert not result["entry_fresh"]
+
+
+def test_label_does_not_assume_time_exit_when_final_bar_missing():
+    now, bars, _, _ = _fixture()
+    start = now - timedelta(minutes=4)
+    result = label_trade(bars.iloc[:-1], start, now, 1.0, 0.6)
+    assert result == {"outcome": "NO_DATA", "missing_reason": "INCOMPLETE_HORIZON"}
+
+
+def test_label_gap_is_not_interpolated():
+    now, bars, _, _ = _fixture()
+    start = now - timedelta(minutes=4)
+    path = bars.drop(index=start + timedelta(minutes=1))
+    result = label_trade(path, start, now, 1.0, 0.6)
+    assert result == {"outcome": "NO_DATA", "missing_reason": "GAP_BEFORE_BARRIER"}
